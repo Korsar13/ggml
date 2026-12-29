@@ -216,6 +216,8 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
         throw vk::OutOfDeviceMemoryError("No suitable memory type found");
     }
 
+    buf->device = device;
+    buf->size = size;
     buf->ptr = nullptr;
 
     if (import_ptr) {
@@ -227,9 +229,6 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
     }
 
     device->device.bindBufferMemory(buf->buffer, buf->device_memory, 0);
-
-    buf->device = device;
-    buf->size = size;
 
     if (device->buffer_device_address) {
         const vk::BufferDeviceAddressInfo addressInfo(buf->buffer);
@@ -313,12 +312,10 @@ static size_t ggml_vk_host_allocation_find(const void * ptr) {
     return SIZE_MAX;
 }
 
-void * ggml_vk_host_malloc(size_t size) {
+void * ggml_vk_host_malloc(vk_device & device, size_t size) {
     VK_LOG_MEMORY("ggml_vk_host_malloc(" << size << ")");
 
-    ggml_vk_instance_init();
-
-    if (vk_instance.multi_device) {
+    if (vk_instance.multi_device && vk_instance.device_host_buffer_import[device->idx]) {
         const size_t align      = std::max<size_t>(vk_instance.host_import_alignment, TENSOR_ALIGNMENT);
         const size_t alloc_size = (size + align - 1) / align * align;
 
@@ -329,16 +326,16 @@ void * ggml_vk_host_malloc(size_t size) {
         vk_host_allocation entry;
         entry.base = ptr;
         entry.size = alloc_size;
+        entry.portable = true;
 
         std::unique_lock<std::shared_mutex> guard(vk_instance.host_allocations_mutex);
         vk_instance.host_allocations.push_back(std::move(entry));
         return ptr;
     }
 
-    vk_device dev0 = ggml_vk_get_device(0);
     vk_buffer buf;
     try {
-        buf = ggml_vk_create_buffer(dev0, size,
+        buf = ggml_vk_create_buffer(device, size,
             {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
              vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent});
     } catch (vk::SystemError&) {
@@ -354,7 +351,7 @@ void * ggml_vk_host_malloc(size_t size) {
     vk_host_allocation entry;
     entry.base             = buf->ptr;
     entry.size             = size;
-    entry.views[dev0->idx] = buf;
+    entry.views[device->idx] = buf;
 
     std::unique_lock<std::shared_mutex> guard(vk_instance.host_allocations_mutex);
     vk_instance.host_allocations.push_back(std::move(entry));
@@ -382,7 +379,7 @@ void ggml_vk_host_free(void * ptr) {
     for (auto & view : entry.views) {
         ggml_vk_destroy_buffer(view);
     }
-    if (vk_instance.multi_device) {
+    if (entry.portable) {
         portable_aligned_free(entry.base);
     }
 }
@@ -401,7 +398,7 @@ void ggml_vk_host_get(const vk_device& device, const void * ptr, vk_buffer& buf,
 
     if (entry.views[device->idx] == nullptr) {
         const uint32_t bit = 1u << device->idx;
-        if (!vk_instance.multi_device || !vk_instance.device_host_buffer_import[device->idx] || (vk_instance.host_import_failed & bit)) {
+        if (!entry.portable || !vk_instance.device_host_buffer_import[device->idx] || (vk_instance.host_import_failed & bit)) {
             return;
         }
         GGML_ASSERT(device->external_memory_host);
@@ -746,8 +743,8 @@ static bool ggml_vk_buffer_host_read_direct(const vk_buffer & buf) {
     // If the device is not an UMA device the memory is host-accessible through rebar. While writing
     // through PCIe is sufficient fast reading back data from PCIe is slower than going through
     // the HW device to host copy path.
-    // AMD UMA: uncached host-visible memory is write-combined, CPU reads are slow
-    const bool slow_host_read = buf->device->vendor_id == VK_VENDOR_ID_AMD &&
+    // UMA: uncached host-visible memory is write-combined, CPU reads are slow (except Nvidia, based on benchmarks)
+    const bool slow_host_read = buf->device->vendor_id != VK_VENDOR_ID_NVIDIA &&
                                 !(buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCached);
     return (buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible) && buf->device->uma && !slow_host_read;
 }
@@ -843,9 +840,25 @@ void ggml_vk_buffer_memset(vk_buffer& dst, size_t offset, uint32_t c, size_t siz
         return;
     }
 
+    // vkCmdFillBuffer requires a 4-byte aligned offset and size, so write the unaligned ends from the matching bytes of c
+    const size_t end           = offset + size;
+    const size_t begin_aligned = std::min(GGML_PAD(offset, 4), end);
+    const size_t end_aligned   = std::max(end - end % 4, begin_aligned);
+
+    const uint8_t * c_bytes = (const uint8_t *) &c;
+    if (begin_aligned > offset) {
+        ggml_vk_buffer_write(dst, offset, c_bytes + offset % 4, begin_aligned - offset);
+    }
+    if (end > end_aligned) {
+        ggml_vk_buffer_write(dst, end_aligned, c_bytes, end - end_aligned);
+    }
+    if (end_aligned == begin_aligned) {
+        return;
+    }
+
     std::lock_guard<std::recursive_mutex> guard(dst->device->mutex);
     vk_context subctx = ggml_vk_begin_sync_ctx(dst->device, dst->device->transfer_queue->cmd_pool);
-    subctx->s->buffer->buf.fillBuffer(dst->buffer, offset, size, c);
+    subctx->s->buffer->buf.fillBuffer(dst->buffer, begin_aligned, end_aligned - begin_aligned, c);
     ggml_vk_submit_sync(dst->device, subctx);
 }
 
